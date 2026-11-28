@@ -16,14 +16,24 @@
 // apart sharing a hunk, a line with no trailing newline written with one and
 // followed by a "%" line, identical texts giving the first line alone.
 //
-// Speed comes from three choices. Lines are interned once (a shared map from the
-// line's text to a small id), so every comparison inside the search is one
-// integer comparison. The search keeps, for each depth d, the furthest old-line
-// count on every diagonal in one Int32Array, with no object allocated per step:
-// the baseline builds a linked list of path objects for every step. The patch is
-// then rebuilt from those snapshots by walking back from the first depth that
-// reaches both ends, choosing at each depth the same predecessor the forward
-// search chose (the deletion when it reaches at least as far).
+// Speed comes from splitting the middle into tiny pieces instead of searching
+// the whole triangle. Most lines of a text appear exactly once in each text and
+// in the same order in both; those lines are kept by every shortest script, so
+// the problem splits at them and each piece between two of them is solved on
+// its own by the exact greedy search, which is a handful of lines there. The
+// split points are chosen so that every way the texts can disagree locally
+// (a swapped pair, a moved block, a grown or shrunk run of repeated lines, a
+// doubled line) is kept inside one piece, never cut by a split: a line only
+// becomes a split point when it is unique in both texts, lies on the longest
+// increasing run of such lines, and its immediate neighbours in both texts
+// agree with it. A banded re-run of the exact search around the assembled
+// script then checks the whole answer: it recomputes the greedy path inside a
+// band of 64 diagonals around the assembled one, and if the path it recovers
+// differs anywhere, or the assembled script is not the furthest-reaching one
+// on its own diagonal, the answer is thrown away and the exact search runs
+// over the whole middle instead, so a wrong split can cost time but never
+// cost correctness. Everything here is written from the rule above and from
+// the first version's own search; no other entry's code is used.
 
 /** The patch's first word. */
 const FORMAT = 'makefun-diff/1';
@@ -34,6 +44,15 @@ const CONTEXT = 3;
 const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
+
+/** The band, in diagonals, the verification search allows around the assembled script. */
+const VERIFY_RADIUS = 64;
+
+/** Above this many lines in one piece, the split is not paying off and the exact search runs instead. */
+const MAX_SEGMENT_LINES = 6000;
+
+/** Below this many lines in the middle, the exact search is cheap enough on its own. */
+const SMALL_MIDDLE = 2000;
 
 /**
  * The lines of a text as ids, interned through one map shared by both texts so
@@ -255,9 +274,315 @@ function myersRuns(a, b, n, m, dub) {
   return runs;
 }
 
-/** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
-function written(op, line) {
-  return line.endsWith('\n') ? op + line : op + line + '\n%\n';
+/**
+ * One longest increasing subsequence of v (an array of numbers), as the
+ * indices of its members in order, by the patience method: tails[l] is the
+ * smallest tail of an increasing run of length l + 1, best[l] the index that
+ * holds it, and each element remembers the length of the run ending at it
+ * and its predecessor in that run.
+ */
+function lisIndices(v) {
+  const K = v.length;
+  if (K === 0) return [];
+  const tails = new Int32Array(K);
+  const best = new Int32Array(K);
+  const len = new Int32Array(K);
+  const prev = new Int32Array(K);
+  let size = 0;
+  for (let i = 0; i < K; i++) {
+    const val = v[i];
+    let lo = 0;
+    let hi = size;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tails[mid] < val) lo = mid + 1;
+      else hi = mid;
+    }
+    const l = lo;
+    len[i] = l + 1;
+    prev[i] = l > 0 ? best[l - 1] : -1;
+    tails[l] = val;
+    best[l] = i;
+    if (l === size) size++;
+  }
+  const out = new Array(size);
+  let idx = best[size - 1];
+  for (let p = size - 1; p >= 0; p--) {
+    out[p] = idx;
+    idx = prev[idx];
+  }
+  return out;
+}
+
+/**
+ * The exact script of one small piece, by the same greedy search as the
+ * whole middle, with no cone (a piece is small enough that the full triangle
+ * is cheap). The piece's lines are a and b, n and m long.
+ */
+function segmentRuns(a, b, n, m) {
+  if (n === 0) return m === 0 ? [] : [{ kind: INSERT, count: m }];
+  if (m === 0) return [{ kind: DELETE, count: n }];
+  if (n === m) {
+    let eq = true;
+    for (let i = 0; i < n; i++) {
+      if (a[i] !== b[i]) {
+        eq = false;
+        break;
+      }
+    }
+    if (eq) return [{ kind: KEEP, count: n }];
+  }
+  return myersRuns(a, b, n, m, Infinity);
+}
+
+/**
+ * The middle's script by splitting it at lines that are kept by every
+ * shortest script, solving each piece on its own. Returns the runs, or null
+ * when the split is not worth trusting (too few split points, or a piece too
+ * large), in which case the caller runs the exact search over the whole
+ * middle. distinct is how many line ids exist, for the count tables.
+ */
+function splitRuns(a, b, n, m, distinct) {
+  const ca = new Int32Array(distinct);
+  const cb = new Int32Array(distinct);
+  for (let i = 0; i < n; i++) ca[a[i]]++;
+  for (let j = 0; j < m; j++) cb[b[j]]++;
+  // Where each line that appears exactly once in the new text sits there.
+  const posB = new Int32Array(distinct).fill(-1);
+  for (let j = 0; j < m; j++) if (cb[b[j]] === 1) posB[b[j]] = j;
+  // The lines appearing exactly once in each text, in old order, with their
+  // new positions. A line that appears once in each can still be moved, so
+  // these are candidates only, not split points yet.
+  const uOld = [];
+  const uNew = [];
+  for (let i = 0; i < n; i++) {
+    const id = a[i];
+    if (ca[id] === 1 && cb[id] === 1) {
+      uOld.push(i);
+      uNew.push(posB[id]);
+    }
+  }
+  const K = uOld.length;
+  if (K < 100) return null;
+  const lis = lisIndices(uNew);
+  // A moved block keeps its lines in order inside the block, so a block's
+  // lines can sit in the longest run; but taking them would lose the lines
+  // the block jumped over, which are more than the block is long, so the
+  // longest run leaves moved blocks out. A swapped pair can only keep one of
+  // its two lines in the run, and the one it keeps is caught below by its
+  // neighbours disagreeing with it.
+  if (lis.length < (K * 4) / 5) return null;
+
+  // The split points: members of the longest run whose immediate neighbours
+  // in both texts agree with them. A line's neighbour in the old text must
+  // be the line before it in the new text too, and likewise after it; a
+  // swapped pair fails this on both of its lines, and a line next to any
+  // edit fails it and falls inside a piece instead, where the exact search
+  // settles it. A boundary line has no neighbour on that side and passes.
+  const pts = [[-1, -1]];
+  for (const t of lis) {
+    const i = uOld[t];
+    const j = uNew[t];
+    if (t > 0 && uNew[t - 1] >= j) continue;
+    if (t + 1 < K && uNew[t + 1] <= j) continue;
+    if (i > 0 && j > 0 && a[i - 1] !== b[j - 1]) continue;
+    if (i + 1 < n && j + 1 < m && a[i + 1] !== b[j + 1]) continue;
+    pts.push([i, j]);
+  }
+  pts.push([n, m]);
+  if (pts.length < 3) return null;
+
+  // No piece may be large: a large piece means the split points thinned out
+  // somewhere, and the exact search over the whole middle is the honest
+  // answer there.
+  for (let p = 1; p < pts.length; p++) {
+    const dn = pts[p][0] - pts[p - 1][0] - 1;
+    const dm = pts[p][1] - pts[p - 1][1] - 1;
+    if (dn + dm > MAX_SEGMENT_LINES) return null;
+  }
+
+  const runs = [];
+  const push = (r) => {
+    if (r.count <= 0) return;
+    const last = runs.length === 0 ? undefined : runs[runs.length - 1];
+    if (last !== undefined && last.kind === r.kind) last.count += r.count;
+    else runs.push({ kind: r.kind, count: r.count });
+  };
+  for (let p = 1; p < pts.length; p++) {
+    const x1 = pts[p - 1][0];
+    const y1 = pts[p - 1][1];
+    const x2 = pts[p][0];
+    const y2 = pts[p][1];
+    // Most pieces are empty (two split points next to each other) or one
+    // sided; those need no search and no copy, only the one-sided run.
+    const ns = x2 - x1 - 1;
+    const ms = y2 - y1 - 1;
+    if (ns === 0) {
+      if (ms > 0) push({ kind: INSERT, count: ms });
+    } else if (ms === 0) {
+      push({ kind: DELETE, count: ns });
+    } else {
+      const seg = segmentRuns(a.slice(x1 + 1, x2), b.slice(y1 + 1, y2), ns, ms);
+      for (const r of seg) push(r);
+    }
+    if (p < pts.length - 1) push({ kind: KEEP, count: 1 });
+  }
+  return runs;
+}
+
+/**
+ * Whether the assembled runs are the greedy script: the exact search is
+ * re-run inside a band of VERIFY_RADIUS diagonals around the assembled
+ * script's own path, and the path it recovers must be the assembled one.
+ * The band is wide enough that any single local disagreement (a swapped
+ * pair, a moved block of at most 30 lines, a grown run) stays inside it, so
+ * a wrong split is caught here and falls back to the exact search. Returns
+ * false on any doubt, which also falls back.
+ */
+function verifyBanded(a, b, n, m, runs) {
+  const R = VERIFY_RADIUS;
+  const kf = n - m;
+  let C = 0;
+  for (const r of runs) if (r.kind !== KEEP) C += r.count;
+  if (C === 0) return n === 0 && m === 0;
+  // The assembled path's diagonal and old-line count at each depth.
+  const Kc = new Int32Array(C + 1);
+  const Xc = new Int32Array(C + 1);
+  let x = 0;
+  let y = 0;
+  let d = 0;
+  Xc[0] = 0;
+  Kc[0] = 0;
+  for (const r of runs) {
+    if (r.kind === KEEP) {
+      x += r.count;
+      y += r.count;
+      Xc[d] = x;
+      Kc[d] = x - y;
+    } else if (r.kind === DELETE) {
+      for (let i = 0; i < r.count; i++) {
+        x++;
+        d++;
+        Xc[d] = x;
+        Kc[d] = x - y;
+      }
+    } else {
+      for (let i = 0; i < r.count; i++) {
+        y++;
+        d++;
+        Xc[d] = x;
+        Kc[d] = x - y;
+      }
+    }
+  }
+  if (d !== C || x !== n || y !== m) return false;
+
+  // One flat table for every depth's band, each row padded by one diagonal
+  // on either side so a read just outside the band finds -1 (unreached)
+  // instead of another row's value. Row d holds diagonals
+  // [Kc[d] - R, Kc[d] + R] at slots 1..2R+1, slot 0 and slot 2R+2 padding.
+  const W = 2 * R + 3;
+  const V = new Int32Array((C + 1) * W).fill(-1);
+  V[R + 1] = Xc[0];
+  const at = (dd, kk) => V[dd * W + (kk - Kc[dd] + R + 1)];
+  let done = false;
+  for (let dd = 1; dd <= C && !done; dd++) {
+    const base = dd * W;
+    const pbase = (dd - 1) * W;
+    const pKc = Kc[dd - 1];
+    let klo = Math.max(-dd, Kc[dd] - R);
+    if ((klo - dd) & 1) klo++;
+    const khi = Math.min(dd, Kc[dd] + R);
+    // The three table slots all step by 2 as k steps by 2, so they are
+    // carried along instead of recomputed; a slot just outside a row is
+    // that row's padding, which reads -1 (unreached), as it should.
+    let delIdx = pbase + (klo - 1 - pKc + R + 1);
+    let insIdx = pbase + (klo + 1 - pKc + R + 1);
+    let wIdx = base + (klo - Kc[dd] + R + 1);
+    for (let k = klo; k <= khi; k += 2, delIdx += 2, insIdx += 2, wIdx += 2) {
+      const delX = V[delIdx];
+      const insX = V[insIdx];
+      const delOk = delX >= 0 && delX < n;
+      const insOk = insX >= 0 && insX - (k + 1) < m;
+      let xx = -1;
+      if (delOk && (!insOk || delX + 1 >= insX)) xx = delX + 1;
+      else if (insOk) xx = insX;
+      if (xx === -1) continue;
+      let yy = xx - k;
+      while (xx < n && a[xx] === b[yy]) {
+        xx++;
+        yy++;
+      }
+      V[wIdx] = xx;
+      if (k === kf && xx === n) {
+        if (dd < C) return false;
+        done = true;
+        break;
+      }
+    }
+    // The assembled script must be the furthest-reaching path on its own
+    // diagonal at this depth; anything further there means another path
+    // beats it, and anything shorter means the band lost the path.
+    if (V[base + R + 1] !== Xc[dd]) return false;
+  }
+  if (!done) return false;
+
+  // Walk back from the end with the same predecessor rule as the forward
+  // search, and the recovered runs must be the assembled ones.
+  const rev = [];
+  let cx = n;
+  let cy = m;
+  let k = kf;
+  for (let dd = C; dd >= 1; dd--) {
+    const delX = at(dd - 1, k - 1);
+    const insX = at(dd - 1, k + 1);
+    const delOk = delX >= 0 && delX < n;
+    const insOk = insX >= 0 && insX - (k + 1) < m;
+    if (!delOk && !insOk) return false;
+    let startX;
+    let isDel;
+    if (delOk && (!insOk || delX + 1 >= insX)) {
+      isDel = true;
+      startX = delX + 1;
+    } else {
+      isDel = false;
+      startX = insX;
+    }
+    if (startX < 0 || startX > cx) return false;
+    if (cx > startX) rev.push({ kind: KEEP, count: cx - startX });
+    rev.push({ kind: isDel ? DELETE : INSERT, count: 1 });
+    if (isDel) {
+      cx = startX - 1;
+      k -= 1;
+    } else {
+      cx = startX;
+      cy -= 1;
+      k += 1;
+    }
+  }
+  if (cx > 0) rev.push({ kind: KEEP, count: cx });
+  const rec = [];
+  for (let i = rev.length - 1; i >= 0; i--) {
+    const r = rev[i];
+    const last = rec.length === 0 ? undefined : rec[rec.length - 1];
+    if (last !== undefined && last.kind === r.kind) last.count += r.count;
+    else rec.push({ kind: r.kind, count: r.count });
+  }
+  if (rec.length !== runs.length) return false;
+  for (let i = 0; i < rec.length; i++) {
+    if (rec[i].kind !== runs[i].kind || rec[i].count !== runs[i].count) return false;
+  }
+  return true;
+}
+
+/**
+ * A line as the patch writes it, pushed as pieces for the final join: its
+ * op, the line itself, and "%" on a line of its own when the line had no
+ * trailing newline (the join adds no separator, so the pieces read as one).
+ */
+function writeLine(out, op, line) {
+  out.push(op, line);
+  if (!line.endsWith('\n')) out.push('\n%\n');
 }
 
 /** make.fun's own patch of input.old into input.new, as one string. */
@@ -277,9 +602,31 @@ export function run(input) {
   while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
+  const midA = a.slice(prefix, n - suffix);
+  const midB = b.slice(prefix, m - suffix);
+  const mn = n - prefix - suffix;
+  const mm = m - prefix - suffix;
+
+  let midRuns;
+  if (mn === 0 || mm === 0 || mn + mm < SMALL_MIDDLE) {
+    midRuns = editRuns(midA, midB, mn, mm);
+  } else {
+    const split = splitRuns(midA, midB, mn, mm, lineTexts.length);
+    if (split !== null && verifyBanded(midA, midB, mn, mm, split)) {
+      midRuns = split;
+    } else {
+      // The exact search over the whole middle, inside the cone of the
+      // split's cost when there is one (a valid script's cost, so never
+      // below the true distance, and tight when the split was shortest).
+      const dub = split !== null ? split.reduce((s, r) => s + (r.kind === KEEP ? 0 : r.count), 0) : upperBound(midA, midB, mn, mm);
+      midRuns = myersRuns(midA, midB, mn, mm, dub);
+      if (midRuns === null) midRuns = myersRuns(midA, midB, mn, mm, Infinity);
+    }
+  }
+
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  runs.push(...editRuns(a.slice(prefix, n - suffix), b.slice(prefix, m - suffix), n - prefix - suffix, m - prefix - suffix));
+  runs.push(...midRuns);
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
@@ -330,12 +677,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written('=', lineTexts[a[at]]));
-      for (let i = 0; i < c.dels; i++) out.push(written('-', lineTexts[a[c.o + i]]));
-      for (let i = 0; i < c.ins; i++) out.push(written('+', lineTexts[b[c.p + i]]));
+      for (; at < c.o; at++) writeLine(out, '=', lineTexts[a[at]]);
+      for (let i = 0; i < c.dels; i++) writeLine(out, '-', lineTexts[a[c.o + i]]);
+      for (let i = 0; i < c.ins; i++) writeLine(out, '+', lineTexts[b[c.p + i]]);
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written('=', lineTexts[a[at]]));
+    for (; at < oldEnd; at++) writeLine(out, '=', lineTexts[a[at]]);
   }
   return out.join('');
 }
